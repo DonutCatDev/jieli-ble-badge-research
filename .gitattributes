@@ -1,3 +1,11 @@
 # Patch context must retain the upstream line endings, including mixed LF/CRLF.
 patches/badge/badge-menu.patch -text
 tools/pi-pico-jl-dongle/br35-transporter/*.patch -text
+firmware/custom-bg02-v35922-test.ufw binary
+firmware/bg02-v35922-resfs.bin binary
+
+# Keep unrelated board images out of the BG02 test archive.
+firmware/custom-fw-ac707n.ufw export-ignore
+firmware/dump_E87.bin export-ignore
+firmware/oem_DG01.bin export-ignore
+tools/ufw-repack/loaderdl-base.ufw export-ignore

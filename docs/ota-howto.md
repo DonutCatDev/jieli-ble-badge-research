@@ -6,7 +6,8 @@ How to flash and update firmware on the JieLi AC707N / BR35 e-badge **entirely o
 > ⚠️ **Security research / educational use only** — on hardware you own. See
 > [DISCLAIMER.md](../DISCLAIMER.md). A failed OTA can require USB-ISP recovery.
 
-> **E87 only.** The DG01 has no `FD00` service — its OTA is pure RCSP, via `qix rcsp-flash`.
+> **E87 only.** For the 2 MiB BG02 see the [BG02 test guide](../README.md).
+> The DG01 has no `FD00` service and uses native RCSP via `qix rcsp-flash`.
 
 The badge is reflashed **directly over the OEM app-only BLE OTA** (the path the ZRun app uses).
 The custom firmware is packaged **fw-custom** — your `app.bin` spliced into an OEM `.ufw`,
@@ -42,7 +43,7 @@ advertised **name** changes `OEM → custom firmware`.
   connection state itself. Install the client: `pip install -e tools/qix-ble`.
 - **Third-party crypto (`jltech`):** vendored as pure Python in `tools/ufw-repack/jltech/` —
   nothing to obtain, no `crcmod`. Only `scripts/gen_chipkey_keyfile.py` still needs the external
-  `jl-misctools` mirror. See [README](../README.md#dependencies).
+  `jl-misctools` mirror. See [research README](../README-research.md#dependencies).
 - **Chipkey:** these images embed the device flashing key `0x9847` (E87, PID 1558). A different
   PID needs a different chipkey/`isd_config.ini` — do **not** reuse `0x9847`.
 - **Power:** badge battery **≥ 30 %**, or USB connected for the **whole** flash window. A

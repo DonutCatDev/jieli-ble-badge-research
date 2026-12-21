@@ -111,7 +111,7 @@ def loader_size(raw):
     return sizes[0]
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("stock", type=Path, nargs="?", help="original 2 MiB V35922 backup")
@@ -119,7 +119,7 @@ def main():
                         help="check the UFW without verifying factory firmware or erased ranges")
     parser.add_argument("ufw", type=Path)
     parser.add_argument("--app-bin", type=Path, help="require exact match with this build")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.package_only:
             print("WARNING: package only. Factory firmware, device geometry and free space "
