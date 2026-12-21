@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Check the BG02 factory reference, application and both loader windows offline."""
+"""Check the BG02 application, loader limits and optionally the factory reference."""
 
 import argparse
 from pathlib import Path
 import struct
+import sys
 import zlib
 
 import check_dg01_geometry as geometry
@@ -112,12 +113,19 @@ def loader_size(raw):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stock", type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("stock", type=Path, nargs="?", help="original 2 MiB V35922 backup")
+    source.add_argument("--package-only", action="store_true",
+                        help="check the UFW without verifying factory firmware or erased ranges")
     parser.add_argument("ufw", type=Path)
     parser.add_argument("--app-bin", type=Path, help="require exact match with this build")
     args = parser.parse_args()
     try:
-        check_reference(args.stock.read_bytes())
+        if args.package_only:
+            print("WARNING: package only. Factory firmware, device geometry and free space "
+                  "are unverified. OTA may overwrite data or brick the badge.", file=sys.stderr)
+        else:
+            check_reference(args.stock.read_bytes())
         ufw = args.ufw.read_bytes()
         size = loader_size(ufw)
         required = check_capacity(size)
@@ -131,7 +139,7 @@ def main():
     print(f"Factory VM {geometry.BG02_EXPECT['VM'][1] // 1024} KiB")
     print(f"V35922 RESFS upper bound {capacity // 1024} KiB after one reserved sector")
     print(f"Custom staging window {(END - CUSTOM_START) // 1024} KiB")
-    print("Loader fits both windows offline. Check the target before updating.")
+    print("Loader fits both nominal limits. Check the target before updating.")
 
 
 if __name__ == "__main__":

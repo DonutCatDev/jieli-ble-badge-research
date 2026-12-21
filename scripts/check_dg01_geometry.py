@@ -192,7 +192,7 @@ def check_image(data: bytes, chipkey: int, board: str) -> int:
         print("\nThe unit's update loader will reject or silently no-op this image.",
               file=sys.stderr)
         return 1
-    print(f"\n{board.upper()} geometry OK — matches the unit's factory table")
+    print(f"\n{board.upper()} geometry OK — matches the reference layout")
     return 0
 
 

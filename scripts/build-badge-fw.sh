@@ -38,6 +38,7 @@ DO_CLEAN=0
 DO_OTA=0
 OTA_OUT=""
 STOCK_DUMP=""
+BG02_DIRECTORY=""
 MENU=1
 
 log()  { printf '\033[1;36m[build]\033[0m %s\n' "$*"; }
@@ -62,8 +63,11 @@ usage: scripts/build-badge-fw.sh [options]
                              (SDK/output/update.ufw with the DG01 chipkey injected)
                        bg02  firmware-builds/custom-fw-bg02-<utc>.ufw
                              (experimental native RCSP image for V35922)
-  --stock-dump PATH  original raw flash dump used for the RESFS directory.
-                     Required for BG02 OTA packaging (V35922, menu, b165).
+  BG02 OTA requires one of these (V35922, menu, b165):
+  --stock-dump PATH  original 2 MiB backup, including firmware and free-space checks
+  --bg02-directory PATH
+                     decoded 64-byte directory (firmware/bg02-v35922-resfs.bin).
+                     Package checks only. Cannot verify factory firmware or free space.
   --no-menu          build the factory watch app instead of the badge menu
   -h, --help         this message
 EOF
@@ -75,6 +79,7 @@ while [[ $# -gt 0 ]]; do
         --clean)   DO_CLEAN=1; shift ;;
         --chipkey) CHIPKEY_ID="${2:?--chipkey needs a value}"; shift 2 ;;
         --stock-dump) STOCK_DUMP="${2:?--stock-dump needs a path}"; shift 2 ;;
+        --bg02-directory) BG02_DIRECTORY="${2:?--bg02-directory needs a path}"; shift 2 ;;
         --no-menu) MENU=0; shift ;;
         --ota)
             DO_OTA=1; shift
@@ -98,16 +103,30 @@ readonly BOARD CHIPKEY_ID OTA_STEM
 if [[ -n "$STOCK_DUMP" && "$BOARD" != "bg02" ]]; then
     fail "--stock-dump is only supported for BG02"
 fi
+if [[ -n "$BG02_DIRECTORY" && ( "$BOARD" != "bg02" || "$DO_OTA" != 1 ) ]]; then
+    fail "--bg02-directory requires --board bg02 --ota"
+fi
+oem_args=()
 if [[ "$BOARD" == "bg02" && "$DO_OTA" == 1 ]]; then
     [[ "$MENU" == 1 && "$CHIPKEY_ID" =~ ^[bB]165$ ]] \
         || fail "BG02 OTA requires the menu build and chipkey b165"
-    if [[ -n "$OTA_OUT" && "$OTA_OUT" -ef "$STOCK_DUMP" ]]; then
-        fail "refusing to overwrite the factory backup"
+    if [[ -n "$BG02_DIRECTORY" ]]; then
+        [[ -z "$STOCK_DUMP" ]] || fail "choose only one of --stock-dump and --bg02-directory"
+        cmp -s -- "$BG02_DIRECTORY" "$REPO_ROOT/firmware/bg02-v35922-resfs.bin" \
+            || fail "expected the exact 64-byte decoded BG02 V35922 directory"
+        oem_args=(--bg02-directory "$BG02_DIRECTORY")
+        inspect_args=(--package-only)
+        warn "Package only. Factory firmware, flash layout and free space on the badge are unverified."
+    else
+        [[ -f "$STOCK_DUMP" ]] || fail "BG02 OTA requires --stock-dump PATH or --bg02-directory PATH"
+        python3 "${REPO_ROOT}/scripts/check_dg01_geometry.py" "$STOCK_DUMP" "$CHIPKEY_ID" --board bg02 \
+            || fail "the provided stock dump does not match BG02 geometry"
+        oem_args=(--oem "$STOCK_DUMP")
+        inspect_args=("$STOCK_DUMP")
     fi
-    [[ -n "${STOCK_DUMP}" && -f "${STOCK_DUMP}" ]] \
-        || fail "BG02 OTA packaging requires --stock-dump PATH to your own 2 MiB backup"
-    python3 "${REPO_ROOT}/scripts/check_dg01_geometry.py" "${STOCK_DUMP}" "${CHIPKEY_ID}" --board bg02 \
-        || fail "the provided stock dump does not match BG02 geometry"
+    if [[ -n "$OTA_OUT" && "$OTA_OUT" -ef "${STOCK_DUMP:-$BG02_DIRECTORY}" ]]; then
+        fail "refusing to overwrite the BG02 packaging input"
+    fi
 fi
 
 # --- prerequisites --------------------------------------------------------
@@ -246,20 +265,25 @@ if [[ "${DO_OTA}" == 1 ]]; then
         python3 "${REPO_ROOT}/tools/ufw-repack/make_app_only_ufw.py" "${native}" "${apponly}"
         [[ -s "${apponly}" ]] || fail "make_app_only_ufw.py produced no output"
 
+        # Keep a failed BG02 package out of the requested output path.
+        candidate="$OTA_OUT"
+        if [[ "$BOARD" == "bg02" ]]; then
+            candidate="$(mktemp "${OTA_OUT}.XXXXXX")"
+            trap 'rm -f "${apponly}" "${candidate}"' EXIT
+        fi
+
         # 2. Re-key to the target chipkey: rewrite the isd_config.ini blob AND re-scramble
         #    the app area, or the unit's boot ROM cannot descramble the code it XIPs.
         log "injecting chipkey 0x${CHIPKEY_ID^^} into the app-only .ufw"
         python3 "${REPO_ROOT}/scripts/inject_chipkey.py" \
-            --ufw "${apponly}" --output "${OTA_OUT}" --chipkey "0x${CHIPKEY_ID}"
-        [[ -s "${OTA_OUT}" ]] || fail "inject_chipkey.py produced no output"
+            --ufw "${apponly}" --output "${candidate}" --chipkey "0x${CHIPKEY_ID}"
+        [[ -s "${candidate}" ]] || fail "inject_chipkey.py produced no output"
         # 3. Splice in the OEM's EXT_RESERVED/RESFS directory. isd_download cannot emit
         #    it (it forces globally ascending addresses and sorts the expand section
         #    last, so RESFS 0x1F7000 after BTIF 0x3FE000 is rejected), so the ini leaves
         #    RESFS undeclared and we graft the factory block on afterwards.
         log "splicing the OEM EXT_RESERVED/RESFS directory into the app-area chain"
-        oem_args=()
-        [[ -n "${STOCK_DUMP}" ]] && oem_args+=(--oem "${STOCK_DUMP}")
-        python3 "${REPO_ROOT}/scripts/fix_area_table.py" "${OTA_OUT}" \
+        python3 "${REPO_ROOT}/scripts/fix_area_table.py" "${candidate}" \
             --chipkey "0x${CHIPKEY_ID}" "${oem_args[@]}" \
             || fail "fix_area_table.py could not graft EXT_RESERVED — see above."
 
@@ -267,13 +291,14 @@ if [[ "${DO_OTA}" == 1 ]]; then
         #    derived from the app size, so a few KB of code growth silently pushes CODE
         #    past 0xF7000; the loader then writes nothing and still reports success.
         log "checking the declared flash geometry against the ${BOARD}'s factory table"
-        python3 "${REPO_ROOT}/scripts/check_dg01_geometry.py" "${OTA_OUT}" "${CHIPKEY_ID}" --board "${BOARD}" \
+        python3 "${REPO_ROOT}/scripts/check_dg01_geometry.py" "${candidate}" "${CHIPKEY_ID}" --board "${BOARD}" \
             || fail "the packed image does not declare this unit's geometry — see above.
        Most likely the app grew past the board's CODE window, or -ex_api_bin came back."
 
         if [[ "${BOARD}" == "bg02" ]]; then
-            python3 "$REPO_ROOT/scripts/inspect_bg02_ota.py" "$STOCK_DUMP" "$OTA_OUT" --app-bin "$APP_BIN" \
-                || fail "BG02 factory reference or loader staging check failed"
+            python3 "$REPO_ROOT/scripts/inspect_bg02_ota.py" "${inspect_args[@]}" "$candidate" --app-bin "$APP_BIN" \
+                || fail "BG02 OTA inspection failed"
+            mv -T -- "$candidate" "$OTA_OUT"
             log "BG02 candidate native RCSP image: ${OTA_OUT} ($(stat -c%s "${OTA_OUT}") bytes)"
             warn "Experimental BG02 OTA. Check the target and recovery plan in docs/bg02-hardware.md."
             log "done."

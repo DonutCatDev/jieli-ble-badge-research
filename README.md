@@ -89,9 +89,9 @@ has also been tested for [BG02](docs/bg02-hardware.md#windows-build). Full list 
 ## Before you flash
 
 > **BG02 owners** should skip the prebuilt E87 image and the 4 MiB dump example.
-> The BG02 workflow needs a private factory backup before the first install.
-> Verify the PCB, the V35922 factory application and the available space before
-> packaging. Later updates use **Settings → Update** over native BLE RCSP.
+> You can [package BG02 without a dump](docs/bg02-hardware.md#packaging-without-a-dump).
+> Before the first install, back up the badge and verify the PCB, the V35922
+> factory application and free space. Later updates use **Settings → Update** over native BLE RCSP.
 > The loader writes into the resource area, so keep the wired recovery path available.
 
 ⚠️ A failed OTA can require USB-ISP recovery. Every one of these will make a flash fail, and some
@@ -145,12 +145,15 @@ the E87. For 2 MiB BG02 units use the [dedicated workflow](docs/bg02-hardware.md
   scripts/build-badge-fw.sh --ota               # each build: app.bin + a flashable BLE-OTA .ufw
   scripts/build-badge-fw.sh --board dg01 --ota  # …for the DG01 wristband instead
   scripts/build-badge-fw.sh --board bg02 --ota --stock-dump /path/to/private/bg02-read1.bin
+  # BG02 package checks only, without a factory dump
+  scripts/build-badge-fw.sh --board bg02 --ota --bg02-directory firmware/bg02-v35922-resfs.bin
   ```
   Choose the target for your hardware. The [E87 and DG01](docs/build-badge-firmware.md#board-comparison)
   use different panels, controls and update protocols. The experimental
   [BG02 / LJ733_MB_V1.5](docs/bg02-hardware.md) has a 2 MiB flash layout
-  and requires a private factory backup for packaging. Its guide covers
-  Pico W recovery, the first wireless install and repeat BLE updates.
+  and can be packaged from 64 bytes of partition metadata. Only the backup
+  workflow checks factory firmware and available space in the dump. Keep a
+  private backup and wired recovery path before attempting installation.
   The custom firmware lives as a patch ([`patches/badge/badge-menu.patch`](patches/badge)) on top
   of the vanilla JieLi SDK, which is the git submodule at
   `tools/community-re/jieli-sdks/e_badge_707_sdk_200` (pinned at the vanilla `main` commit and

@@ -28,7 +28,9 @@ BG02 / LJ733_MB_V1.5 is an experimental 240 × 240, 2 MiB target. Its
 [hardware and Windows build notes](bg02-hardware.md) document the tested
 wired acquisition and recovery procedure. `scripts/build-badge-fw.sh
 --board bg02 --ota --stock-dump /path/to/private/bg02-read1.bin` produces a
-factory-geometry-checked RCSP image. A Windows build installed successfully
+factory-geometry-checked RCSP image. To build without a dump, replace
+`--stock-dump PATH` with [`--bg02-directory firmware/bg02-v35922-resfs.bin`](bg02-hardware.md#packaging-without-a-dump).
+A Windows build installed successfully
 over BLE on one restored V35922 badge. Review the
 [OTA trial and limitations](bg02-hardware.md#windows-ota-trial) first.
 
@@ -109,7 +111,7 @@ For a different unit: `scripts/setup-badge-build.sh --chipkey <id>`, reading
 ## 3. Build
 
 ```sh
-scripts/build-badge-fw.sh [--board e87|dg01|bg02] [--stock-dump PATH] [--clean] [--chipkey <id>] [--ota [PATH]] [--no-menu]
+scripts/build-badge-fw.sh [--board e87|dg01|bg02] [--stock-dump PATH | --bg02-directory PATH] [--clean] [--chipkey <id>] [--ota [PATH]] [--no-menu]
 ```
 
 It verifies every prerequisite *before* compiling, raises `ulimit -n` itself, and checks the
@@ -121,7 +123,8 @@ artifacts afterwards — a build that produced nothing cannot report success.
 | `--clean` | Run `make clean` before building. |
 | `--chipkey <id>` | Defaults to `9847` for E87 and `b165` for DG01 and BG02. BG02 OTA requires `b165`. |
 | `--ota [PATH]` | Package a BLE image, by default under `firmware-builds/` with the board name and UTC timestamp. |
-| `--stock-dump PATH` | Supply the original private V35922 dump. Required for BG02 OTA packaging. |
+| `--stock-dump PATH` | Supply the original private V35922 dump to check factory firmware, geometry and erased ranges. |
+| `--bg02-directory PATH` | Package a BG02 OTA using only the decoded 64-byte V35922 directory. Cannot verify the badge's firmware or free space. |
 | `--no-menu` | Build the factory watch app. Incompatible with BG02 OTA packaging. |
 
 <a id="two-boards-e87-and-dg01"></a>
@@ -140,9 +143,10 @@ artifacts afterwards — a build that produced nothing cannot report success.
 | Client | `qix flash <MAC> <img> --oem` | `qix rcsp-flash <MAC> <img>` | [Checked RCSP workflow](bg02-hardware.md#windows-ota-trial) |
 
 `--board` selects the corresponding `CONFIG_BADGE_BOARD_*` define. It controls
-the panel and input drivers, flash layout and update path. BG02 packaging checks
-the original stock reference, both loader windows and the application bytes
-against the current build. Keep the original dump outside the repository.
+the panel and input drivers, flash layout and update path. BG02 OTA requires
+exactly one of the two sources above. Both modes check the loader size against
+both staging limits and compare application bytes against the current build.
+Keep the original dump outside the repository.
 
 Switching boards **forces a full rebuild**: `BOARD=` only changes `-D` defines, which this
 SDK's Makefile does not track as a dependency, so an incremental build would silently mix

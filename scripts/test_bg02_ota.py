@@ -1,10 +1,67 @@
 """Offline BG02 packaging checks using synthetic flash contents."""
 
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
 import struct
+import sys
 import unittest
+from unittest.mock import patch
 
 import bg02_image as image
+import fix_area_table
 import inspect_bg02_ota as ota
+
+
+class DirectoryTests(unittest.TestCase):
+    directory = Path(__file__).resolve().parents[1] / "firmware" / "bg02-v35922-resfs.bin"
+
+    def test_reference_is_only_two_jlfs_entries(self):
+        block = self.directory.read_bytes()
+        image.check_directory(block)
+        self.assertEqual(len(block), 64)
+        parent, child = (struct.unpack(ota.geometry.ENT, part) for part in (block[:32], block[32:]))
+        self.assertEqual(parent, (0x7A6E, ota.jl_crc16(block[32:]), 32, 64, 0x93, 0xFF, 0,
+                                  b"EXT_RESERVED", b"\0\xff\xff\xff"))
+        self.assertEqual(child, (0x56EA, 0xFFFF, 0x18D000, 0x6E000, 0x92, 0x81, 1,
+                                 b"RESFS\0" + b"\xff" * 6, b"\xff" * 4))
+
+    def test_reject_wrong_size_or_changed_byte(self):
+        block = self.directory.read_bytes()
+        for invalid in (block[:63], block + b"\xff", b""):
+            with self.assertRaises(ValueError):
+                image.check_directory(invalid)
+        for i in range(64):
+            corrupt = bytearray(block)
+            corrupt[i] ^= 1
+            with self.subTest(offset=i), self.assertRaises(ValueError):
+                image.check_directory(corrupt)
+
+    def test_reject_erase_even_with_recomputed_crcs(self):
+        block = bytearray(self.directory.read_bytes())
+        block[32 + 13] = 0x80
+        struct.pack_into("<H", block, 32, ota.jl_crc16(block[34:]))
+        struct.pack_into("<H", block, 2, ota.jl_crc16(block[32:]))
+        struct.pack_into("<H", block, 0, ota.jl_crc16(block[2:32]))
+        with self.assertRaises(ValueError):
+            image.check_directory(block)
+
+    def test_explicit_source_selection(self):
+        directory = str(self.directory)
+        for main, args, error in (
+            (fix_area_table.main, ["in.ufw", "--bg02-directory", directory, "--oem", "stock"], "not allowed"),
+            (fix_area_table.main, ["in.ufw", "--bg02-directory", directory, "--chipkey", "9847"], "0xB165"),
+            (ota.main, ["in.ufw"], "required"),
+            (ota.main, [directory, "in.ufw"], "2 MiB"),
+            (ota.main, ["--package-only", directory, "in.ufw"], "not allowed"),
+            (ota.main, ["--package-only", directory], "invalid UFW"),
+        ):
+            errors = StringIO()
+            with self.subTest(args=args), patch.object(sys, "argv", ["test", *args]), redirect_stderr(errors):
+                with self.assertRaises(SystemExit) as exc:
+                    main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(error, errors.getvalue())
 
 
 class StagingTests(unittest.TestCase):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Splice the OEM's EXT_RESERVED/RESFS directory into a built DG01 .ufw.
+"""Splice the OEM's EXT_RESERVED/RESFS directory into a built DG01 or BG02 .ufw.
 
 WHY THIS EXISTS
 ---------------
@@ -19,30 +19,24 @@ RESFS(0x1F7000) following BTIF(0x3FE000) is rejected outright -- measured:
     ERROR: The reserved(RESFS) config address is less then the prev reserved(BTIF)
     config address, please re-config.
 
-Declaring RESFS in [RESERVED_CONFIG] instead is NOT equivalent: it would become a
-7th child of app_area_head, i.e. a reserved zone the update loader walks, which the
-OEM's is not. So the build leaves RESFS undeclared and this script splices the OEM's
-directory back in afterwards.
+Declaring RESFS in [RESERVED_CONFIG] would make it a seventh child of
+app_area_head. The loader walks both directories, so reproduce the OEM
+hierarchy and preserve the RESFS option that tells it to leave the area alone.
 
 HOW
 ---
-The two 32-byte entries are copied VERBATIM out of the OEM dump after SFC-descramble.
-Their hcrc is jl_crc16 over bytes 2..32 and the dir's dcrc covers its own child, so
-both are position-independent -- nothing inside the block needs recomputing. Only the
-container around it does:
+The two 32-byte entries are position-independent. Copy them from a decoded
+OEM image or use the exact decoded V35922 directory for BG02. The splice
+uses padding inside flash.bin, preserving its length and the UFW offsets.
+Recompute the flash member, entry list and container header CRCs.
 
-  * flash.bin grows by 0x40; everything after the insertion point shifts up by 0x40
-    (safe: those entries are reached by walking `cur += esize`, never by absolute
-    offset, and each carries a self-relative eoff=0x20)
-  * the UFW flash.bin entry's esize/esize2/edcrc
-  * every later UFW member's eoffset, and the container imgsize
-  * the entry-list CRC (over the SCRAMBLED bytes) and the container header CRC
-
-    fix_area_table.py <in.ufw> [-o out.ufw] [--oem firmware/oem_DG01.bin]
+    fix_area_table.py <in.ufw> [-o out.ufw] [--oem dump.bin | --bg02-directory PATH]
                       [--chipkey 0xB165]
 """
 import argparse, struct, sys
 from pathlib import Path
+
+import bg02_image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "ufw-repack"))
@@ -117,29 +111,45 @@ def _ufw_members(ufw: bytearray):
     return full, numents, headersize
 
 
+def _oem_directory(path, key):
+    oem, app_dir = _descrambled(path, key)
+    src = next((e for e in _chain(oem, app_dir) if e["name"] == "EXT_RESERVED"), None)
+    if src is None:
+        raise ValueError(f"no EXT_RESERVED directory in {path}")
+    block = bytes(oem[src["off"]:src["off"] + src["esize"]])
+    child = _unpack(block[0x20:0x40])
+    if jl_crc16(block[2:32]) != src["hcrc"] or jl_crc16(block[0x22:0x40]) != child["hcrc"]:
+        raise ValueError("OEM EXT_RESERVED entry CRCs do not verify")
+    return block
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ufw", type=Path)
     ap.add_argument("-o", "--output", type=Path)
-    ap.add_argument("--oem", type=Path, default=ROOT / "firmware" / "oem_DG01.bin")
-    ap.add_argument("--chipkey", default="0xB165")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--oem", type=Path, help="raw flash dump (default: firmware/oem_DG01.bin)")
+    source.add_argument("--bg02-directory", type=Path, help="decoded 64-byte BG02 V35922 directory")
+    ap.add_argument("--chipkey", type=lambda value: int(value, 16), default=0xB165)
     a = ap.parse_args()
-    key = int(a.chipkey, 16) if isinstance(a.chipkey, str) else a.chipkey
+    key = a.chipkey
     out_path = a.output or a.ufw
 
-    # ---- 1. lift the EXT_RESERVED block out of the OEM dump, in the clear ----
-    oem, oem_app_dir = _descrambled(a.oem, key)
-    src = next((e for e in _chain(oem, oem_app_dir) if e["name"] == "EXT_RESERVED"), None)
-    if src is None:
-        print(f"FAIL: no EXT_RESERVED directory in {a.oem}", file=sys.stderr)
-        return 1
-    block = bytes(oem[src["off"]:src["off"] + src["esize"]])
+    try:
+        if a.bg02_directory:
+            if key != bg02_image.CHIPKEY:
+                ap.error("BG02 requires chipkey 0xB165")
+            if out_path.exists() and out_path.samefile(a.bg02_directory):
+                ap.error("refusing to overwrite the directory file")
+            block = a.bg02_directory.read_bytes()
+            bg02_image.check_directory(block)
+        else:
+            block = _oem_directory(a.oem or ROOT / "firmware/oem_DG01.bin", key)
+    except (OSError, ValueError, RuntimeError, struct.error) as exc:
+        ap.error(str(exc))
     child = _unpack(block[0x20:0x40])
-    if jl_crc16(block[2:32]) != src["hcrc"] or jl_crc16(block[0x22:0x40]) != child["hcrc"]:
-        print("FAIL: OEM EXT_RESERVED entry CRCs do not verify", file=sys.stderr)
-        return 1
-    print(f"  OEM EXT_RESERVED  @0x{src['off']:06x} esize=0x{src['esize']:x}  "
+    print(f"  OEM EXT_RESERVED esize=0x{len(block):x}  "
           f"child {child['name']} off=0x{child['eoff']:06x} len=0x{child['esize']:06x}"
           f"  (both hcrc verified)")
 
@@ -159,12 +169,13 @@ def main() -> int:
         return 1
 
     flash = bytearray(ufw[fb["off"]:fb["off"] + fb["size"]])
-    raw_flash = bytes(flash)          # pre-descramble copy: padding is 0xFF only here
     app_dir = _app_dir_head(bytes(flash))
     jl_sfc_cipher(flash, app_dir, len(flash) - app_dir, app_dir, key)
 
     chain = _chain(flash, app_dir)
     if any(e["name"] == "EXT_RESERVED" for e in chain):
+        if a.bg02_directory:
+            ap.error("input already contains EXT_RESERVED, use the original rekeyed image")
         print("  already has EXT_RESERVED -- nothing to do")
         return 0
     head = next((e for e in chain if e["name"].startswith("app_area_hea")), None)
@@ -226,7 +237,14 @@ def main() -> int:
         return 1
     print(f"  app-area chain now: {' -> '.join(names)}  (all hcrc verified)")
 
-    # ---- 5. rebuild the container around the larger flash.bin ----
+    # Reject wrong-board builds before writing the metadata-only package.
+    if a.bg02_directory:
+        try:
+            bg02_image.check_code(flash)
+        except (ValueError, RuntimeError, struct.error) as exc:
+            ap.error(str(exc))
+
+    # ---- 5. rebuild the container around the updated flash.bin ----
     assert len(flash) == fb["size"], "flash.bin length must not change"
     ufw[fb["off"]:fb["off"] + fb["size"]] = flash
     struct.pack_into("<H", hdr, fb["entry_off"] + 4, jl_crc16(bytes(flash)))

@@ -10,6 +10,24 @@ TRAILER = CODE_END - 32
 CHIPKEY = 0xB165
 
 
+def v35922_directory():
+    """Reconstruct both JLFS entries from the reviewed layout, including padding."""
+    def entry(name, data_crc, offset, size, flags, reserve, index):
+        body = struct.pack("<HIIBBH", data_crc, offset, size, flags, reserve, index)
+        body += (name + b"\0").ljust(16, b"\xff")
+        return struct.pack("<H", geometry.jl_crc16(body)) + body
+
+    child = entry(b"RESFS", 0xFFFF, *geometry.BG02_EXPECT["RESFS"],
+                  geometry.RESFS_EXPECT_ATTR, geometry.RESFS_EXPECT_RES, 1)
+    parent = entry(b"EXT_RESERVED", geometry.jl_crc16(child), 32, 64, 0x93, 0xFF, 0)
+    return parent + child
+
+
+def check_directory(block):
+    if block != v35922_directory():
+        raise ValueError("expected the exact 64-byte decoded BG02 V35922 EXT_RESERVED/RESFS directory")
+
+
 def check_app_match(embedded, expected):
     if expected is not None and embedded != expected:
         raise ValueError("packaged app.bin differs from the current build")
@@ -24,6 +42,10 @@ def check_code(raw, expected_app=None):
     decoded = bytearray(raw)
     geometry.jl_sfc_cipher(decoded, APP_DIR, len(decoded) - APP_DIR, APP_DIR, CHIPKEY)
 
+    # The standalone inspector must verify the same directory as the packer.
+    # Matching the RESFS address alone would miss altered flags or extra data.
+    directory = APP_DIR + geometry._entry(decoded, APP_DIR)["esize"]
+    check_directory(decoded[directory:directory + 64])
     return check_payload(decoded, expected_app)
 
 

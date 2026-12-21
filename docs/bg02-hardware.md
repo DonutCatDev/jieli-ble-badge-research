@@ -6,7 +6,7 @@ revision and flash layout before using this target. A BLE name of `BG02` alone
 does not establish compatibility. The E87 and DG01 images use 4 MiB layouts.
 
 1. [Identify the hardware](#identified-hardware) and make [two verified backups](#physical-access-and-firmware-acquisition) with a Pico W. Keep them private and retain a wired recovery path.
-2. [Build and check the app-only package](#build-and-packaging). Packaging requires the original factory dump for the resource directory and staging checks.
+2. [Build and check the app-only package](#build-and-packaging). Use the original backup for full checks, or the [64-byte directory](#packaging-without-a-dump) for package checks alone.
 3. Review the [Windows OTA trial](#windows-ota-trial) before flashing. Once the custom updater is installed, open **Settings → Update** for [subsequent updates](#custom-to-custom-updates).
 
 **Risk of data loss.** The OTA loader writes into the resource area. Even a
@@ -183,6 +183,35 @@ The wrapper also compares the packaged application with the current `app.bin`.
 Passing `--app-bin` to the standalone inspector performs the same comparison.
 It cannot check the current contents of a live badge.
 
+### Packaging without a dump
+
+For LJ733_MB_V1.5 with the 2 MiB V35922 layout, select one source per build.
+The following command uses the [decoded directory](../firmware/bg02-v35922-resfs.bin)
+in the repository. An independently extracted file must match all 64 bytes.
+
+```sh
+scripts/build-badge-fw.sh --board bg02 --ota ../custom-bg02.ufw --bg02-directory firmware/bg02-v35922-resfs.bin
+```
+
+The file contains two 32-byte JLFS entries. `EXT_RESERVED` points to its only
+child, `RESFS` at `0x18D000` with length `0x06E000` and preserve option `0x81`.
+The packer reconstructs both headers from these fields, names, indices,
+checksums and padding and requires an exact match. All 64 bytes matched the
+decoded directory in both reads of the tested badge. No resource contents,
+device address or factory application bytes are needed. A raw flash slice
+is still scrambled and will fail the check.
+
+Both paths check the packaged application, UFW and JLFS integrity, declared
+partition layout, absence of reserved-zone payloads and loader size against
+the two nominal limits. The same Windows build produced byte-identical UFWs
+with either source.
+
+**The directory cannot verify a target badge.** It gives no evidence that the
+installed firmware has the reviewed V35922 staging code or that the data and
+loader ranges are empty. An incompatible update can destroy resources or leave
+the badge unable to boot. Keep two verified backups and wired recovery available
+before flashing. Wired CODE preparation still needs the original backup.
+
 The Windows V13 application was 984,352 bytes. Its packed flash member
 was `0xF6000` bytes with a declared `0xF9000`-byte PRCT region.
 
@@ -263,15 +292,28 @@ try {
 ```
 
 The expected USB status is `Device Offline`. The packer still generates
-`update.ufw`. The offline image can be prepared for the factory geometry
-using the existing repository scripts. From the repository root, substitute
-the private original backup path and keep all artifacts outside the repository.
+`update.ufw`. From the repository root, prepare the app-only image for
+either packaging path. Keep the build artifacts outside the repository.
 
 ```sh
 python tools/ufw-repack/make_app_only_ufw.py ../bg02-package/update.ufw ../bg02-package/app-only.ufw
 python scripts/inject_chipkey.py --ufw ../bg02-package/app-only.ufw --output ../bg02-package/rekeyed.ufw --chipkey 0xB165
+```
+
+With the original private backup, run both commands below.
+
+```sh
 python scripts/fix_area_table.py ../bg02-package/rekeyed.ufw -o ../bg02-package/custom-bg02.ufw --oem /path/to/private/bg02-read1.bin --chipkey 0xB165
 python scripts/inspect_bg02_ota.py /path/to/private/bg02-read1.bin ../bg02-package/custom-bg02.ufw --app-bin ../bg02-package/app.bin
+```
+
+For [packaging without a dump](#packaging-without-a-dump), use this pair instead.
+To check a prebuilt UFW on its own, omit `--app-bin` and its path. This skips
+the comparison with a local build.
+
+```sh
+python scripts/fix_area_table.py ../bg02-package/rekeyed.ufw -o ../bg02-package/custom-bg02.ufw --bg02-directory firmware/bg02-v35922-resfs.bin
+python scripts/inspect_bg02_ota.py --package-only ../bg02-package/custom-bg02.ufw --app-bin ../bg02-package/app.bin
 ```
 
 The packer's VM warning applies to the default staging path. See the
@@ -305,8 +347,7 @@ full-size application bank.
 
 Use a charged badge, disconnect its charger and close any other BLE
 client. Compare the About and RCSP identifiers above before considering a
-different unit. Keep the original backup private. The UFW packaging step
-uses its resource directory. Never restore an entire flash dump from
+different unit. Keep the original backup private. Never restore an entire flash dump from
 another badge. A matching BLE name alone cannot establish flash geometry.
 
 Use the local `qix-ble` client. Set `$badge` to the intended device's BLE
