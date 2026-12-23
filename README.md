@@ -17,8 +17,11 @@ You can use the prebuilt image without a stock dump, compiler or SDK.
 > [Back up your unit first](docs/bg02-hardware.md#physical-access-and-firmware-acquisition)
 > if you need a way back. A BLE-only restore has not been verified.
 
-An earlier build installed over BLE on one restored V35922 badge after a retry.
-This **BG02 UPDATE** build passed offline checks and still needs a hardware test.
+A [tester in issue #13](https://github.com/ElectronicCats/jieli-ble-badge-research/issues/13#issuecomment-7955242474)
+installed this **BG02 UPDATE** image directly from V35922 on Windows 11.
+Touch and both buttons worked after reboot. The tester used a local wrapper
+to retry a missed device query. This branch now handles that case in the client.
+
 Stop if you have a DG01, E87, XL9853 display or a different board revision.
 The name `BG02` alone cannot identify the hardware.
 
@@ -108,6 +111,9 @@ missing or different, or you cannot confirm which badge you selected.
 | `project_code` | `jl_sdk_ac697_publish` |
 | `fw_version` | `fw=1.16.2.28` |
 
+If the first read times out, the client makes up to three attempts in total
+on the same connection. It ignores unrelated notifications while waiting.
+If `info` fails, check the connection and repeat `info` before installing.
 These fields cannot establish the physical flash layout. Avoid `--probe-only`.
 The badge can start preparing the loader as soon as it accepts an update inquiry.
 
@@ -135,16 +141,17 @@ yourself. On Linux the client may refresh the Bluetooth bond.
 | --- | --- |
 | Loader | `E8 notify-size=68714` and `E6=0x80` |
 | Reconnect | The badge disconnects and may change address. Let the client reconnect automatically. |
-| Application | `E8 notify-size=1003520` and `E6=0x00` |
+| Application | `E8 notify-size=1007616` and `E6=0x00` |
 | Reboot | Swipe into **BADGE TOOL** and open **Settings → Update**. Look for **BG02 UPDATE**. |
 
-The transfer sizes come from the earlier V35922 trial. This helper is for a
+The transfer sizes are for the bundled UFW. This helper is for a
 first install. For later updates see [custom-to-custom OTA](docs/bg02-hardware.md#custom-to-custom-updates).
 
 The progress percentage can jump ahead. Confirm the new screen after reboot.
-If the transfer stops, **do not immediately rerun install**. A badge in loader
-mode needs the second transfer, and repeating the first inquiry may interfere
-with recovery. Keep the device powered and review the
+After `E6=0x80` the client stops if it cannot find or confirm the loader
+or if the second transfer fails. It never restarts the first inquiry.
+**Do not immediately rerun install.** A badge in loader mode needs the
+second transfer. Keep the device powered and review the
 [trial and interruption notes](docs/bg02-hardware.md#windows-ota-trial).
 
 ## Report the result

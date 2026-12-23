@@ -112,11 +112,18 @@ qix fs get <mac> <id_hex> --dev USB|SD0|SD1|FLASH --output file.bin
 qix flash <mac> <wrapped.ufw> [--no-validate] [--probe-only] [--oem] [--bootstrap] [--req-timeout S]
 
 # native JieLi RCSP OTA (service AE00) — for SDK builds (EC-BADGE); .ufw WITHOUT Qix wrapper
-qix rcsp-flash <mac> <update.ufw> [--probe-only] [--no-auth] [--json] [--relink-delay 10]
+qix rcsp-flash <mac> <update.ufw> [--check-app] [--probe-only] [--no-auth] [--json] [--relink-delay 10]
 ```
 
-- `--probe-only` (both) does ZERO writes to flash: only the negotiation handshake;
-  exit 0 if the badge accepts the `.ufw`, 3 if it rejects it.
+- `--check-app` requires normal application mode before E1. Target information
+  reads (0x03) in `sysinfo` and the OTA mode checks share one timeout across
+  up to three requests on the same connection. Unrelated frames and stale
+  replies are skipped.
+- `rcsp-flash --probe-only` stops after E1/E2. Accepting E2 can start loader
+  preparation on single-bank devices even before any firmware blocks are sent.
+- After E6 `0x80`, the client looks for the loader and checks its mode before
+  starting pass 2. Failure stops the command. Check the current device mode
+  before retrying. A running loader needs pass 2 without a fresh E1/E2 inquiry.
 - `qix flash --oem` = auth+bootstrap + long REQ_UPDATE timeout (~15s): use it for the
   first flash over a stock badge (which reacts slowly).
 

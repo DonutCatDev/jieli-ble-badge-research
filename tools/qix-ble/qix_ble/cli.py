@@ -1191,100 +1191,70 @@ def cmd_rcsp_flash(args) -> int:
                   f"({r.dt_ms:.0f} ms) — no firmware blocks sent")
         return 0 if r.accepted else 3
 
-    # ── full flash: this firmware's OTA is TWO passes (single-bank + loader) ──
-    #   pass 1: the running app pulls the LOADER, verifies it, reboots into it (E6=0x80)
-    #   pass 2: the loader re-advertises and pulls the real firmware (E6=0x00)
-    # The device reboots between passes (dropping the link), so we reconnect.
-    MAX_PASSES = 5
-    for attempt in range(1, MAX_PASSES + 1):
-        last = [-1]
+    # Each phase runs at most once. Once E6=0x80 stages the loader, going
+    # back to the application's E1/E2 inquiry can start a second update.
+    def progress_for(phase):
+        last = -1
 
-        def progress(p: float, _a=attempt):
+        def progress(p: float):
+            nonlocal last
             pct = int(p * 100)
-            if pct != last[0]:
-                print(f"\r  [pass {_a}] flashing… {pct}%", end="", flush=True)
-                last[0] = pct
+            if pct != last:
+                print(f"\r  [pass {phase}] flashing… {pct}%", end="", flush=True)
+                last = pct
+
+        return progress
+
+    with QixTransport(args.mac) as t:
+        if not args.no_auth:
+            AuthSession(t, step_timeout=args.timeout).do_handshake()
+            print("[pass 1] auth OK", file=sys.stderr)
+        updater = RcspOtaUpdater(t)
+        if args.check_app and updater.mandatory_upgrade_flag(args.timeout) != 0:
+            print("Cannot confirm normal application mode. Stopping before E1.", file=sys.stderr)
+            return 3
+        result = updater.flash(ufw, on_progress=progress_for(1), timeout=args.timeout)
+
+    print(f"\n[pass 1] result: E6=0x{result:02x} ({E6_RESULT.get(result, 'unknown')})")
+    if result == 0x80:
+        # rcsp_ota already sent 0x0B and waited for the device to drop the
+        # link. The loader has no SMP. Reconnect without pairing or bonding.
+        print(f"loader staged — waiting {args.relink_delay:.0f}s for it to boot…",
+              file=sys.stderr)
+        _stop_agent()
+        _os.environ.pop("QIX_PAIR", None)
+        _os.environ["QIX_NO_PAIR"] = "1"
+        time.sleep(args.relink_delay)
 
         try:
-            with QixTransport(args.mac) as t:
-                if not args.no_auth:
-                    AuthSession(t, step_timeout=args.timeout).do_handshake()
-                    print(f"[pass {attempt}] auth OK", file=sys.stderr)
-                updater = RcspOtaUpdater(t)
-                if args.check_app and updater.mandatory_upgrade_flag(args.timeout) != 0:
-                    print("Cannot confirm normal application mode. Stopping before E1.", file=sys.stderr)
-                    return 3
-                result = updater.flash(ufw, on_progress=progress, timeout=args.timeout)
-        except (BleConnectionError, QixTimeoutError) as e:
-            print()
-            if attempt == 1:
-                raise  # a pass-1 failure is a real error — let main() report it
-            print(f"[pass {attempt}] reconnect/transfer hiccup ({e}) — the device may "
-                  f"still be rebooting; retrying in {args.relink_delay:.0f}s…", file=sys.stderr)
-            time.sleep(args.relink_delay)
-            continue
-
-        print()
-        desc = E6_RESULT.get(result, "unknown")
-        print(f"[pass {attempt}] result: E6=0x{result:02x} ({desc})")
-        if result == 0x00:
-            print("OTA SUCCESS ✓ — the device will reboot into the new firmware 🎉")
-            return 0
-        if result == 0x80:
-            # Pass 1 done. rcsp_ota already sent 0x0B and waited for the DEVICE to drop
-            # the link (it no longer disconnects on our side). What is left here is the
-            # reconnect + pass 2, which must NOT re-run E1/E2 — see flash_pass2().
-            #
-            # The loader has no SMP, so connect plain (no pairing, no bond).
-            print(f"loader staged — waiting {args.relink_delay:.0f}s for it to boot…",
-                  file=sys.stderr)
-            _stop_agent()
-            _os.environ.pop("QIX_PAIR", None)
-            _os.environ["QIX_NO_PAIR"] = "1"
-            time.sleep(args.relink_delay)
-
             target = _find_loader(args.mac, timeout=40.0)
             if target is None:
-                print("could not find the loader advertising — retrying", file=sys.stderr)
-                continue
+                print("[pass 2] Loader not found. Check the badge mode before retrying.",
+                      file=sys.stderr)
+                return 2
             if target != args.mac:
                 print(f"loader is advertising under a DIFFERENT address: {target}",
                       file=sys.stderr)
+            with QixTransport(target) as t2:
+                if not args.no_auth:
+                    AuthSession(t2, step_timeout=args.timeout).do_handshake()
+                    print("[pass 2] auth OK", file=sys.stderr)
+                up2 = RcspOtaUpdater(t2)
+                if not up2.looks_like_loader(timeout=args.timeout):
+                    print("[pass 2] Cannot confirm loader mode. Stopping before E3.",
+                          file=sys.stderr)
+                    return 3
+                result = up2.flash_pass2(ufw, on_progress=progress_for(2), timeout=args.timeout)
+        except (BleConnectionError, QixTimeoutError) as exc:
+            print(f"\n[pass 2] {exc}. Stopping without restarting E1/E2. "
+                  "Check the badge mode before retrying.", file=sys.stderr)
+            return 2
+        print(f"\n[pass 2] result: E6=0x{result:02x} ({E6_RESULT.get(result, 'unknown')})")
 
-            last2 = [-1]
-            def progress2(p: float):
-                pct = int(p * 100)
-                if pct != last2[0]:
-                    print(f"\r  [pass 2] flashing… {pct}%", end="", flush=True)
-                    last2[0] = pct
-            try:
-                with QixTransport(target) as t2:
-                    if not args.no_auth:
-                        AuthSession(t2, step_timeout=args.timeout).do_handshake()
-                        print("[pass 2] auth OK", file=sys.stderr)
-                    up2 = RcspOtaUpdater(t2)
-                    if not up2.looks_like_loader(timeout=args.timeout):
-                        print("[pass 2] attr 9 says this is NOT the loader — aborting "
-                              "rather than re-running E1/E2 against the app",
-                              file=sys.stderr)
-                        return 3
-                    result = up2.flash_pass2(ufw, on_progress=progress2,
-                                             timeout=args.timeout)
-            except (BleConnectionError, QixTimeoutError) as e:
-                print(f"\n[pass 2] {e} — retrying", file=sys.stderr)
-                continue
-            print()
-            desc = E6_RESULT.get(result, "unknown")
-            print(f"[pass 2] result: E6=0x{result:02x} ({desc})")
-            if result == 0x00:
-                print("OTA SUCCESS ✓ — the device will reboot into the new firmware 🎉")
-                return 0
-            print(f"OTA FAILED at E6=0x{result:02x} ({desc})", file=sys.stderr)
-            return 3
-        print(f"OTA FAILED at E6=0x{result:02x} ({desc})", file=sys.stderr)
-        return 3
-
-    print(f"reached MAX_PASSES={MAX_PASSES} without an 0x00 success", file=sys.stderr)
+    if result == 0x00:
+        print("OTA SUCCESS ✓ — the device will reboot into the new firmware 🎉")
+        return 0
+    print(f"OTA FAILED at E6=0x{result:02x} ({E6_RESULT.get(result, 'unknown')})", file=sys.stderr)
     return 3
 
 

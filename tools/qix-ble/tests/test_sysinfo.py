@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from qix_ble.errors import BadgeRejected
+from qix_ble.errors import BadgeRejected, BleConnectionError, TimeoutError as QixTimeoutError
 from qix_ble.rcsp_frame import RcspFrame
 from qix_ble.rcsp_session import RcspSession
 from qix_ble.sysinfo import (
@@ -152,15 +152,80 @@ def test_get_target_info_status_rejection():
     )
     with pytest.raises(BadgeRejected, match="status=0x02"):
         get_target_info(sess)
+    assert len(t.ae01_sent) == 1
 
 
-def test_get_target_info_unexpected_cmd():
+def test_target_info_ignores_pushes_and_unrelated_responses():
     sess, t = _make_session()
-    t.queue_rcsp_response(
-        RcspFrame(flag=0x00, cmd=0x99, payload=bytes([0x00, 0x00]))
+    t.queue_rcsp_responses(
+        RcspFrame(0x80, 0x09, b"\x01"),
+        RcspFrame(0x00, 0x99, b"\x00\x00"),
+        RcspFrame(0xc0, 0x03, b"\x00\x00"),
+        RcspFrame(0x00, 0x03, b"\x00\x00\x02\x09\x00"),
     )
-    with pytest.raises(BadgeRejected, match="unexpected cmd"):
+    assert get_target_info(sess).raw == b"\x02\x09\x00"
+    assert len(t.ae01_sent) == 1
+
+
+def test_target_info_retry_uses_new_sequence_and_skips_late_reply(monkeypatch):
+    sess, t = _make_session()
+    receive = t.recv_rcsp_frame
+
+    def receive_after_timeout(timeout):
+        if len(t.ae01_sent) == 1:
+            raise QixTimeoutError("no first reply")
+        return receive(timeout)
+
+    monkeypatch.setattr(t, "recv_rcsp_frame", receive_after_timeout)
+    t.queue_rcsp_responses(
+        RcspFrame(0, 0x03, b"\x00\x00\x02\x09\x01"),
+        RcspFrame(0, 0x03, b"\x00\x01\x02\x09\x00"),
+    )
+    assert get_target_info(sess, mask=16, platform=2).raw == b"\x02\x09\x00"
+    assert [RcspFrame.decode(raw).payload for raw in t.ae01_sent] == [
+        bytes.fromhex("00 00000010 02"), bytes.fromhex("01 00000010 02"),
+    ]
+
+
+def test_target_info_timeout_is_bounded():
+    sess, t = _make_session()
+    with pytest.raises(QixTimeoutError, match="0x03"):
         get_target_info(sess)
+    assert [RcspFrame.decode(raw).cmd for raw in t.ae01_sent] == [3, 3, 3]
+
+
+def test_target_info_pushes_do_not_extend_deadline(monkeypatch):
+    sess, t = _make_session()
+    now = 0
+
+    def push(timeout):
+        nonlocal now
+        now += 1
+        assert now <= 6
+        return RcspFrame(0x80, 0x09, b"\x01")
+
+    monkeypatch.setattr("qix_ble.sysinfo.time.monotonic", lambda: now)
+    monkeypatch.setattr(t, "recv_rcsp_frame", push)
+    with pytest.raises(QixTimeoutError):
+        get_target_info(sess, timeout=6)
+    assert now == 6
+    assert len(t.ae01_sent) == 3
+
+
+def test_target_info_does_not_retry_malformed_reply_or_disconnect(monkeypatch):
+    sess, t = _make_session()
+    t.queue_rcsp_response(RcspFrame(0, 0x03, b"\x00"))
+    with pytest.raises(BadgeRejected, match="sequence"):
+        get_target_info(sess)
+    assert len(t.ae01_sent) == 1
+
+    def disconnect(timeout):
+        raise BleConnectionError("link lost")
+
+    monkeypatch.setattr(t, "recv_rcsp_frame", disconnect)
+    with pytest.raises(BleConnectionError):
+        get_target_info(sess)
+    assert len(t.ae01_sent) == 2
 
 
 # ── get_sys_info tests ───────────────────────────────────────────────────────

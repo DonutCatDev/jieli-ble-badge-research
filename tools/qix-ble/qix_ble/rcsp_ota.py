@@ -39,6 +39,7 @@ from dataclasses import dataclass
 
 from qix_ble.errors import BadgeRejected, TimeoutError as QixTimeoutError
 from qix_ble.rcsp_frame import RcspFrame
+from qix_ble.sysinfo import read_target_info
 from qix_ble.rcsp_session import (
     _parse_inner,
     _build_response_body,
@@ -81,7 +82,7 @@ E2_CAN_UPDATE: dict[int, str] = {
 }
 E6_RESULT: dict[int, str] = {
     0x00: "success — update applied, ready to reboot",
-    0x80: "loader downloaded (dual-bank: relink + retransfer needed)",
+    0x80: "loader downloaded, reconnect to transfer the application",
     0x01: "verify failed",
     0x02: "update failed",
     0x03: "key mismatch",
@@ -359,11 +360,11 @@ class RcspOtaUpdater:
 
     def mandatory_upgrade_flag(self, timeout: float = 6.0) -> int | None:
         """Read GetTargetInfo attr 9. An absent or malformed flag is unknown."""
-        sn = self._send_command(0x03, bytes.fromhex("ffffffff") + b"\x00")
-        inner = self._wait_response(0x03, sn, timeout)
-        if inner.status not in (None, 0):
+        try:
+            tlv = read_target_info(self.transport, self._next_seq, timeout)
+        except BadgeRejected as exc:
+            log.warning("Cannot confirm RCSP mode: %s", exc)
             return None
-        tlv = inner.payload
         i = 0
         while i + 2 <= len(tlv):
             ln = tlv[i]

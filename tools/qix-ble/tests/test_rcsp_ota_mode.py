@@ -1,20 +1,35 @@
 """Offline checks for the two RCSP update phases."""
 import os
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from qix_ble.cli import build_parser
+from qix_ble.errors import TimeoutError as QixTimeoutError
+from qix_ble.rcsp_frame import RcspFrame
 from qix_ble.rcsp_ota import RcspOtaUpdater
 
 
 class TestRcspMode(TestCase):
     def updater(self, payload, status=0):
         updater = RcspOtaUpdater(Mock())
-        updater._wait_response = Mock(return_value=SimpleNamespace(
-            status=status, payload=bytes.fromhex(payload)))
+        updater.transport.recv_rcsp_frame.side_effect = [
+            RcspFrame(0, 0x03, bytes([status, seq]) + bytes.fromhex(payload))
+            for seq in (0, 1)
+        ]
         return updater
+
+    def test_mode_reads_retry_only_target_info(self):
+        for mode in (0, 1):
+            transport = Mock()
+            transport.recv_rcsp_frame.side_effect = [
+                QixTimeoutError(), RcspFrame(0x80, 0x09, b"\x01"), QixTimeoutError(),
+                RcspFrame(0, 0x03, bytes([0, 2, 2, 9, mode])),
+            ]
+            updater = RcspOtaUpdater(transport)
+            self.assertEqual(updater.mandatory_upgrade_flag(), mode)
+            sent = [call.args[0] for call in transport.send_rcsp_frame.call_args_list]
+            self.assertEqual([(f.cmd, f.payload[0]) for f in sent], [(3, 0), (3, 1), (3, 2)])
 
     def test_app(self):
         updater = self.updater("04 08 00 01 01 04 09 00 00 00")

@@ -25,10 +25,11 @@ Status 0x00 = success; cualquier otro = badge rejected.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Optional
 
-from qix_ble.errors import BadgeRejected
+from qix_ble.errors import BadgeRejected, TimeoutError as QixTimeoutError
 from qix_ble.rcsp_frame import RcspFrame
 
 log = logging.getLogger("qix_ble.sysinfo")
@@ -199,42 +200,52 @@ def _parse_tlv(payload: bytes, attr_names: dict[int, str],
 
 # ── Request senders ──────────────────────────────────────────────────────────
 
+def read_target_info(transport, next_seq, timeout: float, mask: int = 0xFFFFFFFF,
+                     platform: int = 0) -> bytes:
+    """Read 0x03 on an existing connection, sharing the timeout across attempts.
+
+    V35922 sometimes drops the first query after authentication. Only retry a
+    missing reply. A rejection, malformed response or link failure is final.
+    """
+    params = (mask & 0xFFFFFFFF).to_bytes(4, "big") + bytes([platform & 0xFF])
+    deadline = time.monotonic() + timeout
+    for attempts_left in (3, 2, 1):
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        # Unsolicited pushes must not extend the wait for this request.
+        attempt_end = now + (deadline - now) / attempts_left
+        seq = next_seq()
+        transport.send_rcsp_frame(RcspFrame(
+            flag=FLAG_PHONE_REQ, cmd=CMD_GET_TARGET_INFO, payload=bytes([seq]) + params,
+        ))
+        while (remaining := attempt_end - time.monotonic()) > 0:
+            try:
+                resp = transport.recv_rcsp_frame(timeout=remaining)
+            except QixTimeoutError:
+                break
+            if resp.flag & 0x80 or resp.cmd != CMD_GET_TARGET_INFO:
+                continue
+            if len(resp.payload) < 2:
+                raise BadgeRejected("target_info: missing status or sequence", cmd=CMD_GET_TARGET_INFO)
+            status, echo = resp.payload[:2]
+            if echo != seq:
+                continue  # Delayed reply to a previous request.
+            if status:
+                raise BadgeRejected(f"target_info: status=0x{status:02x}",
+                                    cmd=CMD_GET_TARGET_INFO, state=status)
+            return bytes(resp.payload[2:])
+        if attempts_left > 1:
+            log.info("No reply to GetTargetInfo seq=%d, retrying on the same connection", seq)
+    raise QixTimeoutError(f"no matching GetTargetInfo (0x03) response in {timeout}s")
+
+
 def get_target_info(rcsp_session, mask: int = 0xFFFFFFFF, platform: int = 0,
                     timeout: float = 10.0) -> TargetInfoResult:
-    """RCSP cmd 0x03 — TLV con protocol/firmware/MAC/vid_pid/etc.
-
-    Requiere session post-auth. `rcsp_session` debe exponer `.transport`,
-    `._check_auth()`, `._next_seq()`.
-    """
+    """RCSP cmd 0x03 — TLV con protocol/firmware/MAC/vid_pid/etc."""
     rcsp_session._check_auth()
-    seq = rcsp_session._next_seq()
-    param = (
-        bytes([seq])
-        + (mask & 0xFFFFFFFF).to_bytes(4, "big")
-        + bytes([platform & 0xFF])
-    )
-    frame = RcspFrame(flag=FLAG_PHONE_REQ, cmd=CMD_GET_TARGET_INFO, payload=param)
-    log.debug("get_target_info: TX seq=0x%02x mask=0x%08x platform=%d", seq, mask, platform)
-    rcsp_session.transport.send_rcsp_frame(frame)
-
-    resp = rcsp_session.transport.recv_rcsp_frame(timeout=timeout)
-    if resp.cmd != CMD_GET_TARGET_INFO:
-        raise BadgeRejected(
-            f"target_info: unexpected cmd 0x{resp.cmd:02x} (expected 0x03)",
-            cmd=CMD_GET_TARGET_INFO,
-        )
-    if len(resp.payload) < 2:
-        raise BadgeRejected(
-            f"target_info: response payload corto ({len(resp.payload)}B)",
-            cmd=CMD_GET_TARGET_INFO,
-        )
-    status = resp.payload[0]
-    if status != 0x00:
-        raise BadgeRejected(
-            f"target_info: status=0x{status:02x}",
-            cmd=CMD_GET_TARGET_INFO, state=status,
-        )
-    tlv_data = bytes(resp.payload[2:])
+    tlv_data = read_target_info(rcsp_session.transport, rcsp_session._next_seq, timeout,
+                                mask, platform)
     attrs = _parse_tlv(tlv_data, TARGET_INFO_ATTR_NAMES, _decode_target_info_attr)
     log.info("get_target_info: %d attrs parsed", len(attrs))
     return TargetInfoResult(

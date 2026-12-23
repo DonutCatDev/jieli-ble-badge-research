@@ -25,10 +25,22 @@ tested badge. Recheck the layout if resources have changed since acquisition.
 | Still unverified | Direct V35922 → V13, XL9853 hardware, other PCB revisions, individual tools such as Scanner, and off-state current. |
 
 V4 through V13 are historical test labels. V13 (`BG02 OTA 4`) was the
-last build tested on hardware. The revised code displays `BG02 UPDATE`.
+last build tested on the original unit. The revised code displays `BG02 UPDATE`.
 It locks Back and the long-press gesture when the native RCSP inquiry
 is accepted and releases the lock on a failed download or aborted connection.
-The revised controls still need a physical test, including failure and retry.
+The lock and its release after an interruption still need a physical test.
+
+### Independent V35922 install
+
+A [second tester](https://github.com/ElectronicCats/jieli-ble-badge-research/issues/13#issuecomment-7955242474)
+installed the prebuilt UFW from `1540dee` directly over BLE on a BG02/K66
+running V35922. They used Windows 11, Python 3.11.16 and Bleak 3.1.0, with a
+local wrapper to retry missed target reads. The loader requested 68,714 bytes
+and returned E6 `0x80`. It reappeared one address higher in loader mode.
+The application requested 1,007,616 bytes, matching this UFW's `flash.bin`,
+and returned E6 `0x00`. The two passes took about 59 seconds. The tester
+confirmed `BG02 UPDATE`, touch and both buttons after reboot. The older
+transfer sizes below refer to earlier builds.
 
 To display the `BG02 INPUT` overlay with heartbeat, LCD ID, ADC values and
 touch counters, add `BG02_INPUT_DEBUG=1` to a clean SDK menu build.
@@ -373,7 +385,7 @@ starts the update. On Linux the client can refresh the host bond.
 qix -v rcsp-flash $badge $image --check-app --timeout 10 --relink-delay 7
 ```
 
-The test used a private instrumented runner around the same
+The original V35922 → V9 test used a private instrumented runner around the same
 `RcspOtaUpdater` calls. The `--check-app` option reproduces the initial
 GetTargetInfo check. Keep authentication enabled. On this unit E1
 requested zero bytes and E2 accepted the inquiry. This gives no assurance
